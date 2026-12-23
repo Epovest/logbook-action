@@ -13,14 +13,14 @@ inputs:
     description: 'The UUID of the Epovest project the entry belongs to.'
     required: true
   label:
-    description: 'Short wording of the action, as it will show next to the citation curves.'
+    description: 'Short wording of the action, as it will show next to the citation curves. 160 characters at most.'
     required: true
   category:
     description: 'One of content, technical, translation, canon, press, other.'
     required: false
     default: 'technical'
   notes:
-    description: 'Free notes. Left empty, the repository, the commit and the run are recorded.'
+    description: 'Free notes, 2000 characters at most. Left empty, the repository, the commit and the run are recorded.'
     required: false
     default: ''
   occurred-at:
@@ -38,8 +38,8 @@ inputs:
 
 outputs:
   entry-id:
-    description: 'The id of the logbook entry that was recorded.'
+    description: 'The id of the logbook entry. Empty when Epovest could not be reached.'
 
 runs:
-  using: 'node20'
+  using: 'node24'
   main: 'index.js'
