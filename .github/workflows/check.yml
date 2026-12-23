@@ -4,22 +4,56 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
-  check:
+  tests:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: 20
-      - name: Syntax
-        run: node --check index.js
-      - name: The action metadata parses
-        run: node -e "const fs=require('fs');const y=fs.readFileSync('action.yml','utf8');if(!/^name:/m.test(y)||!/runs:/m.test(y))process.exit(1);console.log('action.yml looks well formed')"
-      - name: It refuses a missing key
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: node --test test/action.test.js
+
+  # The action as a workflow meets it: the runner reads action.yml, picks its own Node.js, passes
+  # the inputs and takes the output back.
+  runner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Start a stand-in for the API
         run: |
-          set +e
-          env "INPUT_PROJECT-ID=x" "INPUT_LABEL=y" node index.js
-          code=$?
-          set -e
-          test $code -ne 0 && echo "refused as expected"
+          node test/fake-api.js 8787 &
+          curl --silent --retry 20 --retry-delay 1 --retry-connrefused --output /dev/null \
+            --data '{}' http://127.0.0.1:8787/v1/projects/ready/logbook
+      - name: It records an entry
+        id: recorded
+        uses: ./
+        with:
+          api-key: epo_not-a-real-key
+          project-id: 019f0000-0000-7000-8000-000000000001
+          label: Checked by ${{ github.workflow }}
+          api-base: http://127.0.0.1:8787/v1
+      - name: It refuses a missing key
+        id: refused
+        continue-on-error: true
+        uses: ./
+        with:
+          api-key: ''
+          project-id: 019f0000-0000-7000-8000-000000000001
+          label: Never sent
+      - name: Both ended as they should
+        env:
+          ENTRY_ID: ${{ steps.recorded.outputs.entry-id }}
+          REFUSED: ${{ steps.refused.outcome }}
+        run: |
+          test "$ENTRY_ID" = 019f0000-0000-7000-8000-00000000e471
+          test "$REFUSED" = failure
