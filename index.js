@@ -1,6 +1,7 @@
 'use strict'
 
 const fs = require('node:fs')
+const http = require('node:http')
 const { setTimeout: sleep } = require('node:timers/promises')
 
 const CATEGORIES = ['content', 'technical', 'translation', 'canon', 'press', 'other']
@@ -96,6 +97,24 @@ function readRequest () {
   return { url: readBase() + '/projects/' + projectId.toLowerCase() + '/logbook', apiKey, body }
 }
 
+// A runner behind a proxy names it in its environment, and the fetch of Node.js only goes through
+// it when told to. Left alone, every call would go straight out, fail, and leave a warning on each
+// deploy. Returns what to add to that warning when the proxy could not be followed from here.
+function followProxy () {
+  const named = ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy'].some(name => process.env[name])
+  if (!named || process.env.NODE_USE_ENV_PROXY) return ''
+  try {
+    if (typeof http.setGlobalProxyFromEnv === 'function') {
+      http.setGlobalProxyFromEnv()
+      return ''
+    }
+  } catch (error) {
+    // The code alone: the message quotes the address, which may carry the password of the proxy.
+    return ' The proxy named in the environment of this runner could not be used (' + (error.code || 'invalid address') + ').'
+  }
+  return ' This runner names a proxy in its environment: add NODE_USE_ENV_PROXY: 1 to the env of this step to send the entry through it.'
+}
+
 function networkProblem (error, timeoutMs) {
   if (error.name === 'TimeoutError') return 'no answer within ' + timeoutMs / 1000 + ' s'
   const cause = error.cause || error
@@ -142,11 +161,14 @@ async function record (timing) {
   const { status, text } = await post(readRequest(), timing)
   const payload = parse(text)
 
-  if (status >= 400 && payload?.error) {
-    throw new Error('Epovest refused the entry (' + status + ' ' + payload.error + '): ' + (payload.message || 'no detail given.'))
+  // A refusal of the API names its reason in a word. Anything else that fails, a proxy or a
+  // firewall on the way included, is not the API speaking.
+  if (status >= 400 && typeof payload?.error === 'string') {
+    const detail = typeof payload.message === 'string' && payload.message ? payload.message : 'no detail given.'
+    throw new Error('Epovest refused the entry (' + status + ' ' + payload.error + '): ' + detail)
   }
   const id = payload?.entry?.id
-  if (status < 200 || status > 299 || !UUID.test(id)) {
+  if (status < 200 || status > 299 || typeof id !== 'string' || !UUID.test(id)) {
     throw new NotRecorded('the answer (' + status + ') does not come from the Epovest API')
   }
 
@@ -160,11 +182,13 @@ async function record (timing) {
 // Never process.exit() here: a fetch socket may still be closing, and killing the loop mid-flight
 // crashes libuv instead of failing the step cleanly.
 async function run (timing = {}) {
+  let proxyHint = ''
   try {
+    proxyHint = followProxy()
     await record({ ...TIMING, ...timing })
   } catch (error) {
     if (error instanceof NotRecorded) {
-      tell('warning', 'The entry was not recorded: ' + error.message + '.')
+      tell('warning', 'The entry was not recorded: ' + error.message + '.' + proxyHint)
     } else {
       tell('error', error.message)
       process.exitCode = 1

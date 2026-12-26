@@ -50,6 +50,9 @@ jobs:
           api-key: ''
           project-id: 019f0000-0000-7000-8000-000000000001
           label: Never sent
+          # The stand-in records whatever reaches it: should the refusal ever give way, this step
+          # would succeed, where the real API would turn the key down and hide it.
+          api-base: http://127.0.0.1:8787/v1
       - name: Both ended as they should
         env:
           ENTRY_ID: ${{ steps.recorded.outputs.entry-id }}

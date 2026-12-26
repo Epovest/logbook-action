@@ -4,6 +4,7 @@ const { test } = require('node:test')
 const assert = require('node:assert/strict')
 const { spawn } = require('node:child_process')
 const fs = require('node:fs')
+const http = require('node:http')
 const os = require('node:os')
 const path = require('node:path')
 const { fakeApi, json, recorded, ENTRY_ID } = require('./fake-api.js')
@@ -14,7 +15,7 @@ const PROJECT = '019f0000-0000-7000-8000-000000000001'
 
 // The action runs as the runner runs it: its own process, inputs in the environment, everything it
 // says on stdout. Only the waits are shortened.
-async function run (inputs, { env = {}, timeoutMs = 2000 } = {}) {
+async function run (inputs, { env = {}, timeoutMs = 2000, longestWaitMs, prelude = '' } = {}) {
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'logbook-action-'))
   const output = path.join(folder, 'output')
   fs.writeFileSync(output, '')
@@ -22,7 +23,9 @@ async function run (inputs, { env = {}, timeoutMs = 2000 } = {}) {
   const variables = { PATH: process.env.PATH, GITHUB_OUTPUT: output, ...env }
   for (const [name, value] of Object.entries(inputs)) variables['INPUT_' + name.toUpperCase()] = value
 
-  const script = 'const action = require("./index.js"); action.run && action.run({ delays: [10, 10], timeoutMs: ' + timeoutMs + ' })'
+  // Left out, the ceiling of the action stands: JSON drops what is undefined.
+  const timing = JSON.stringify({ delays: [10, 10], timeoutMs, longestWaitMs })
+  const script = prelude + 'const action = require("./index.js"); action.run && action.run(' + timing + ')'
   const child = spawn(process.execPath, ['-e', script], { cwd: ROOT, env: variables })
   let stdout = ''
   child.stdout.on('data', chunk => { stdout += chunk })
@@ -108,7 +111,12 @@ test('refuses a key pasted with a line break, without printing any of it', async
 })
 
 test('sends the key over https only', async () => {
-  for (const base of ['http://api.epovest.com/v1', 'ftp://api.epovest.com', 'api.epovest.com/v1']) {
+  const bases = [
+    'http://api.epovest.com/v1', 'ftp://api.epovest.com', 'api.epovest.com/v1',
+    // Only this very machine is reached in clear, never a name that merely starts or ends like it.
+    'http://localhost.example.com/v1', 'http://127.0.0.1.example.com/v1', 'http://localhost@example.com/v1', 'http://example.com/localhost'
+  ]
+  for (const base of bases) {
     const result = await run({ 'api-key': KEY, 'project-id': PROJECT, label: 'x', 'api-base': base })
     assert.equal(result.code, 1, base)
     assert.match(result.said, /^::error::api-base must be an https/, base)
@@ -130,6 +138,13 @@ test('refuses unusable inputs before calling anyone', async () => {
     assert.match(result.said, message)
     assert.equal(result.requests.length, 0)
   }
+})
+
+test('a project id pasted in capitals reaches the API in lower case, the only case it reads', async () => {
+  const result = await against([recorded], { 'project-id': PROJECT.toUpperCase() })
+
+  assert.equal(result.code, 0)
+  assert.equal(result.requests[0].url, '/v1/projects/' + PROJECT + '/logbook')
 })
 
 test('a label out of a commit message gives the runner no command', async () => {
@@ -183,6 +198,114 @@ test('waits as long as the API asks', async () => {
   assert.ok(Date.now() - started >= 1000)
 })
 
+test('never waits longer than its ceiling, whatever the API asks', async () => {
+  const started = Date.now()
+  const result = await against(
+    [(request, response) => json(response, 429, { error: 'rate_limited', message: 'Slow down.' }, { 'Retry-After': '86400' }), recorded],
+    {},
+    { longestWaitMs: 300 }
+  )
+
+  assert.equal(result.code, 0)
+  assert.equal(result.requests.length, 2)
+  assert.equal(result.outputs, 'entry-id=' + ENTRY_ID + '\n')
+  assert.ok(Date.now() - started >= 300)
+})
+
+test('takes nothing but a UUID for the id of the entry', async () => {
+  const ids = [ENTRY_ID + '\nentry-id=another', 'entry', '', 42, null, [ENTRY_ID], { toString: null }, { id: ENTRY_ID }]
+  for (const id of ids) {
+    const result = await against([(request, response) => json(response, 201, { entry: { id } })])
+    const name = JSON.stringify(id)
+
+    assert.equal(result.code, 0, name)
+    assert.match(result.said, /^::warning::The entry was not recorded: the answer \(201\) does not come from the Epovest API\.$/, name)
+    assert.equal(result.outputs, '', name)
+  }
+})
+
+test('a failure that is not the API speaking leaves the deploy green', async () => {
+  const answers = [
+    { error: { code: 403, message: 'Forbidden' } },
+    { error: true, message: 'Blocked by the firewall.' },
+    { errors: ['access_denied'] },
+    ['access_denied'],
+    'access_denied'
+  ]
+  for (const answer of answers) {
+    const result = await against([(request, response) => json(response, 403, answer)])
+    const name = JSON.stringify(answer)
+
+    assert.equal(result.code, 0, name)
+    assert.match(result.said, /^::warning::The entry was not recorded: the answer \(403\) does not come from the Epovest API\.$/, name)
+    assert.equal(result.requests.length, 1, name)
+  }
+})
+
+// A proxy as a runner meets it: named in the environment, asked to open a tunnel to the API. This
+// one notes the request and hangs up, which is all it takes to know the action went through it.
+async function fakeProxy () {
+  const tunnels = []
+  const server = http.createServer((request, response) => response.end())
+  server.on('connect', (request, socket) => {
+    tunnels.push(request.url)
+    socket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n')
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+
+  return {
+    address: 'http://127.0.0.1:' + server.address().port,
+    tunnels,
+    close: () => new Promise(resolve => {
+      server.close(resolve)
+      server.closeAllConnections()
+    })
+  }
+}
+
+test('goes through the proxy the runner names', async () => {
+  const proxy = await fakeProxy()
+  try {
+    // A name that resolves nowhere: only a proxy can have been asked for it.
+    const inputs = { 'api-key': KEY, 'project-id': PROJECT, label: 'x', 'api-base': 'https://api.epovest.invalid/v1' }
+
+    for (const name of ['HTTPS_PROXY', 'https_proxy']) {
+      proxy.tunnels.length = 0
+      const result = await run(inputs, { env: { [name]: proxy.address } })
+      assert.equal(result.code, 0, name)
+      assert.deepEqual(proxy.tunnels, Array(3).fill('api.epovest.invalid:443'), name)
+      assert.match(result.said, /^::warning::The entry was not recorded: .+, 3 times in a row\.$/, name)
+    }
+
+    proxy.tunnels.length = 0
+    const direct = await run(inputs)
+    assert.equal(direct.code, 0)
+    assert.deepEqual(proxy.tunnels, [])
+
+    // An older runner, whose Node.js 24 cannot be told from here: the warning says what to add.
+    const older = await run(inputs, { env: { HTTPS_PROXY: proxy.address }, prelude: 'delete require("node:http").setGlobalProxyFromEnv; ' })
+    assert.equal(older.code, 0)
+    assert.deepEqual(proxy.tunnels, [])
+    assert.match(older.said, /^::warning::The entry was not recorded: .+, 3 times in a row\. This runner names a proxy in its environment: add NODE_USE_ENV_PROXY: 1 to the env of this step/)
+
+    // And that line of the workflow is enough, on any Node.js 24.
+    const told = await run(inputs, { env: { HTTPS_PROXY: proxy.address, NODE_USE_ENV_PROXY: '1' }, prelude: 'delete require("node:http").setGlobalProxyFromEnv; ' })
+    assert.equal(told.code, 0)
+    assert.deepEqual(proxy.tunnels, Array(3).fill('api.epovest.invalid:443'))
+  } finally {
+    await proxy.close()
+  }
+})
+
+test('a proxy it cannot use is said, without its address, and the deploy stays green', async () => {
+  const result = await against([recorded], { 'api-base': 'https://api.epovest.invalid/v1' }, { env: { HTTPS_PROXY: 'user:secret-of-the-proxy@nowhere' } })
+
+  assert.equal(result.code, 0)
+  assert.match(result.said, /^::warning::The entry was not recorded: .+ The proxy named in the environment of this runner could not be used \([A-Z_]+\)\.$/)
+  assert.ok(!result.said.includes('secret-of-the-proxy'))
+  assert.equal(result.requests.length, 0)
+})
+
 test('an outage of Epovest warns and leaves the deploy green', async () => {
   const html = status => (request, response) => { response.writeHead(status, { 'Content-Type': 'text/html' }); response.end('<html>\n::error::x</html>') }
   const cases = {
@@ -233,6 +356,12 @@ test('action.yml, README.md and the code tell the same inputs', () => {
   assert.equal(declared.length, 8)
   assert.deepEqual(sorted(readme.split('## Inputs')[1].split('\n## ')[0].matchAll(/^\| `([a-z-]+)` \|/gm)), declared)
   assert.deepEqual(sorted(code.matchAll(/input\('([a-z-]+)'\)/g)), declared)
+
+  // The address every workflow uses, since nobody sets api-base: no test above goes through it.
+  const base = 'https://api.epovest.com/v1'
+  assert.match(metadata, new RegExp("^ {2}api-base:\\n(?: {4}.+\\n)*? {4}default: '" + base + "'$", 'm'))
+  assert.ok(code.includes("const DEFAULT_BASE = '" + base + "'\n"))
+  assert.ok(readme.includes('| `api-base` | no | `' + base + '` |'))
 
   assert.match(metadata, /^ {2}using: 'node24'$/m)
   assert.match(metadata, /^ {2}main: 'index\.js'$/m)
